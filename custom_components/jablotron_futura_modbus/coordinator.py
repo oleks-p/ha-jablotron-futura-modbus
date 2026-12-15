@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import logging
 import time
@@ -11,7 +12,7 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
@@ -194,6 +195,9 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
         device_name: str = DEFAULT_NAME,
     ) -> None:
         opts = options or {}
+        # One write sequence at a time: read-before, send and read-back are
+        # three requests, and the client's lock covers only one of them.
+        self._write_lock = asyncio.Lock()
         self._fast_interval = int(opts.get(CONF_SCAN_INTERVAL, DEFAULT_SCAN_INTERVAL))
         self._slow_interval = max(
             int(opts.get(CONF_SLOW_INTERVAL, DEFAULT_SLOW_INTERVAL)),
@@ -531,6 +535,7 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
         self,
         items: list[_WriteItem],
         send: Callable[[], Awaitable[None]],
+        context: Context | None = None,
     ) -> None:
         """Run one write, read it back, and report each register on the bus.
 
@@ -553,35 +558,42 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
         sent = False
         after: list[int] | None = None
 
-        # A code register reads back its lock state, not the code, so there is
-        # nothing to compare and nothing to learn before writing it either.
-        if not secret:
-            try:
-                before = await self.client.read("holding", start, count)
-            except FuturaConnectionError as err:
-                # Nothing was sent: a unit that does not answer a read will not
-                # take the write either, and one timeout is enough to wait for.
-                failure = err
-            except FuturaModbusError:
-                before = None  # unreadable is not unwritable
+        # One sequence at a time: a second write to the same register must not
+        # land between this one's read-before and read-back.
+        async with self._write_lock:
+            # A code register reads back its lock state, not the code, so there
+            # is nothing to compare and nothing to learn before writing it.
+            if not secret:
+                try:
+                    before = await self.client.read("holding", start, count)
+                except FuturaTimeoutError:
+                    # One unanswered read says little about the write: send it
+                    # and let the read-back judge. `old` stays unknown.
+                    before = None
+                except FuturaConnectionError as err:
+                    # Nothing was sent: a connection that is down will not take
+                    # the write either.
+                    failure = err
+                except FuturaModbusError:
+                    before = None  # unreadable is not unwritable
 
-        if failure is None:
-            try:
-                await send()
-                sent = True
-            except (FuturaConnectionError, FuturaModbusError) as err:
-                failure = err
+            if failure is None:
+                try:
+                    await send()
+                    sent = True
+                except (FuturaConnectionError, FuturaModbusError) as err:
+                    failure = err
 
-        if sent and not secret:
-            try:
-                after = await self.client.read("holding", start, count)
-            except (FuturaConnectionError, FuturaModbusError) as err:
-                failure = err
+            if sent and not secret:
+                try:
+                    after = await self.client.read("holding", start, count)
+                except (FuturaConnectionError, FuturaModbusError) as err:
+                    failure = err
 
         records = self._records(items, before, after, failure, sent, secret)
         for record in records:
             self.write_log.append(record)
-            self._fire_written(record)
+            self._fire_written(record, context)
 
         if after is not None:
             self._patch_cache(start, after)
@@ -651,12 +663,15 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
             offset += width
         return records
 
-    def _fire_written(self, record: dict[str, Any]) -> None:
+    def _fire_written(
+        self, record: dict[str, Any], context: Context | None = None
+    ) -> None:
         """Tell the bus. Reporting must never be what breaks a write."""
         try:
             self.hass.bus.async_fire(
                 EVENT_WRITTEN,
                 {**record, "entry_id": self.config_entry.entry_id},
+                context=context,
             )
         except Exception:  # noqa: BLE001 - the caller's error matters more
             _LOGGER.warning("Could not report the write of %s", record["key"],
@@ -676,7 +691,9 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
             translation_placeholders={"error": str(failure)},
         )
 
-    async def async_write(self, key: str, value: float) -> None:
+    async def async_write(
+        self, key: str, value: float, context: Context | None = None
+    ) -> None:
         """Write a register by key, scaling and encoding as its type requires."""
         reg = BY_KEY[key]
         if not reg.writable or reg.table is not Table.HOLDING:
@@ -694,9 +711,11 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
             async def send() -> None:
                 await self.client.write_single(reg.address, words[0])
 
-        await self._reported_write([_WriteItem(key, reg.address, words, reg)], send)
+        await self._reported_write([_WriteItem(key, reg.address, words, reg)], send, context)
 
-    async def async_write_raw(self, table: str, address: int, value: int) -> None:
+    async def async_write_raw(
+        self, table: str, address: int, value: int, context: Context | None = None
+    ) -> None:
         """Escape hatch for registers the map does not model."""
         if table != Table.HOLDING.value:
             raise ValueError("only holding registers are writable")
@@ -709,9 +728,9 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
         async def send() -> None:
             await self.client.write_single(address, value)
 
-        await self._reported_write([_WriteItem(key, address, words, reg)], send)
+        await self._reported_write([_WriteItem(key, address, words, reg)], send, context)
 
-    async def async_stop_all_functions(self) -> None:
+    async def async_stop_all_functions(self, context: Context | None = None) -> None:
         """Clear boost, circulation, overpressure, night and party at once."""
         zeros = [0, 0, 0, 0, 0]
         items = [
@@ -723,9 +742,11 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
         async def send() -> None:
             await self.client.write_multiple(1, zeros)
 
-        await self._reported_write(items, send)
+        await self._reported_write(items, send, context)
 
-    async def async_write_away(self, begin: int, end: int) -> None:
+    async def async_write_away(
+        self, begin: int, end: int, context: Context | None = None
+    ) -> None:
         """Set the away period as one FC16 across both timestamps.
 
         Holding 6-9 is one structure to the unit; reported per timestamp like
@@ -740,9 +761,9 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
         async def send() -> None:
             await self.client.write_multiple(6, words)
 
-        await self._reported_write(items, send)
+        await self._reported_write(items, send, context)
 
-    async def async_clear_away(self) -> None:
+    async def async_clear_away(self, context: Context | None = None) -> None:
         """Clear the away period, a timestamp at a time as it always was."""
         for key in ("away_begin", "away_end"):
             reg = BY_KEY[key]
@@ -750,4 +771,4 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
             async def send(address: int = reg.address) -> None:
                 await self.client.write_multiple(address, [0, 0])
 
-            await self._reported_write([_WriteItem(key, reg.address, [0, 0], reg)], send)
+            await self._reported_write([_WriteItem(key, reg.address, [0, 0], reg)], send, context)

@@ -8,10 +8,11 @@ make a write that is lost, refused, ignored or half-kept.
 
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
-from homeassistant.core import HomeAssistant
+from homeassistant.core import Context, HomeAssistant
 from homeassistant.exceptions import HomeAssistantError, ServiceValidationError
 from pymodbus.exceptions import ModbusIOException
 from pytest_homeassistant_custom_component.common import async_capture_events
@@ -285,9 +286,14 @@ async def test_a_raw_write_to_nowhere_is_refused(coordinator, events):
     assert events[-1].data["outcome"] == "refused"
 
 
-async def test_a_dead_unit_is_not_written_to(coordinator, events, mock_client):
-    """The read before the write got no answer: nothing is sent, and it is said."""
-    mock_client.silent = lambda *_: True
+async def test_a_lost_connection_before_the_write_sends_nothing(
+    coordinator, events, mock_client
+):
+    """The read before the write lost the connection: nothing is sent, and it is said."""
+    async def lost(address, count=1, **kwargs):
+        raise ConnectionError("reset")
+
+    mock_client.read_holding_registers = lost
     with pytest.raises(HomeAssistantError) as raised:
         await coordinator.async_write("ventilation", 3)
     assert raised.value.translation_key == "write_failed"
@@ -295,6 +301,70 @@ async def test_a_dead_unit_is_not_written_to(coordinator, events, mock_client):
     assert event.data["outcome"] == "no_answer"
     assert event.data["old"] is None
     assert mock_client.writes == []
+
+
+async def test_a_timeout_before_the_write_does_not_stop_it(
+    coordinator, events, mock_client
+):
+    """One unanswered read-before proceeds with the write, `old` unknown."""
+    real = mock_client.read_holding_registers
+    calls = 0
+
+    async def first_unanswered(address, count=1, **kwargs):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise ModbusIOException("No response received")
+        return await real(address, count=count, **kwargs)
+
+    mock_client.read_holding_registers = first_unanswered
+    old = mock_client.peek(Table.HOLDING, 0)
+    new = 3 if old != 3 else 4
+    await coordinator.async_write("ventilation", new)
+    (event,) = events
+    assert event.data["outcome"] == "applied"
+    assert event.data["old"] is None
+    assert event.data["new"] == new
+
+
+async def test_overlapping_writes_to_one_register_are_both_applied(
+    hass, coordinator, events, mock_client
+):
+    """Each write's read-before, send and read-back run uninterrupted."""
+    for name in ("read_holding_registers", "write_register"):
+        real = getattr(mock_client, name)
+
+        async def slow(*args, _real=real, **kwargs):
+            await asyncio.sleep(0.01)  # a request on the wire takes time
+            return await _real(*args, **kwargs)
+
+        setattr(mock_client, name, slow)
+
+    results = await asyncio.gather(
+        coordinator.async_write("temperature_setpoint", 21.5),
+        coordinator.async_write("temperature_setpoint", 22.0),
+        return_exceptions=True,
+    )
+    await hass.async_block_till_done()
+
+    assert results == [None, None]
+    assert [(e.data["new"], e.data["read_back"], e.data["outcome"]) for e in events] == [
+        (21.5, 21.5, "applied"),
+        (22.0, 22.0, "applied"),
+    ]
+
+
+async def test_a_service_calls_context_reaches_the_event(
+    hass, coordinator, events
+):
+    context = Context()
+    await hass.services.async_call(
+        DOMAIN, "set_function", {"function": "boost", "duration": 600},
+        blocking=True, context=context,
+    )
+    await hass.async_block_till_done()
+    assert events
+    assert all(event.context.id == context.id for event in events)
 
 
 async def test_secrets_never_leave_the_integration(

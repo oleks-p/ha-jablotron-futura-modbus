@@ -12,7 +12,11 @@
   read back up to 5 s lower than written; everything else compares the raw
   words exactly. Codes and passwords are reported without their values and
   judged by the acknowledgment alone, and the diagnostics redact their
-  registers, decoded and raw. The last 20 writes are kept in the diagnostics.
+  registers, decoded and raw. The last 20 writes are kept in the diagnostics. One write runs at a time, so
+  two writes to one register cannot read each other's value back as a failure;
+  one unanswered read before a write no longer stops it (the event's `old` is
+  then null), while a lost connection still does, with nothing sent. The event
+  carries the caller's context.
 - **Last successful read:** a diagnostic timestamp sensor that moves on every
   poll that read the unit. The unit keeps its last readings through a timeout,
   so nothing else shows whether it still answers.

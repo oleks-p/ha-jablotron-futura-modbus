@@ -291,11 +291,11 @@ def _async_register_services(hass: HomeAssistant) -> None:
         # and the register map exposes no clock to compare against -- only the
         # RTC battery voltage. Left as one request because it is the better
         # reading of the spec, not because it fixed anything.
-        await coordinator.async_write_away(begin_ts, end_ts)
+        await coordinator.async_write_away(begin_ts, end_ts, context=call.context)
 
     async def clear_away(call: ServiceCall) -> None:
         coordinator = _resolve(hass, call)
-        await coordinator.async_clear_away()
+        await coordinator.async_clear_away(context=call.context)
 
     async def set_function(call: ServiceCall) -> None:
         coordinator = _resolve(hass, call)
@@ -306,7 +306,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
             raise ServiceValidationError(
                 f"{function} accepts {low}-{high} seconds, got {duration}"
             )
-        await coordinator.async_write(f"{function}_timer", duration)
+        await coordinator.async_write(f"{function}_timer", duration, context=call.context)
 
     async def set_external_sensor(call: ServiceCall) -> None:
         coordinator = _resolve(hass, call)
@@ -314,7 +314,7 @@ def _async_register_services(hass: HomeAssistant) -> None:
         base = 300 + (index - 1) * 10
         # Through the coordinator, so the slot's entities appear and show the
         # values straight away rather than at the next slow poll.
-        await coordinator.async_write_raw("holding", base, 1)
+        await coordinator.async_write_raw("holding", base, 1, context=call.context)
         for offset, key, scale in (
             (2, "temperature", 10),
             (3, "humidity", 1),
@@ -323,14 +323,14 @@ def _async_register_services(hass: HomeAssistant) -> None:
         ):
             if key in call.data:
                 raw = int(round(float(call.data[key]) * scale))
-                await coordinator.async_write_raw("holding", base + offset, raw & 0xFFFF)
+                await coordinator.async_write_raw("holding", base + offset, raw & 0xFFFF, context=call.context)
 
     async def unlock_service(call: ServiceCall) -> None:
         coordinator = _resolve(hass, call)
         # Through the reported path, as a secret: the outcome is heard like any
         # write's, and the code itself goes nowhere.
         try:
-            await coordinator.async_write_raw("holding", 900, call.data["code"])
+            await coordinator.async_write_raw("holding", 900, call.data["code"], context=call.context)
         except HomeAssistantError as err:
             raise ServiceValidationError(
                 "The unit refused the service code; registers at 900 and above "
@@ -340,7 +340,8 @@ def _async_register_services(hass: HomeAssistant) -> None:
     async def write_register(call: ServiceCall) -> None:
         coordinator = _resolve(hass, call)
         await coordinator.async_write_raw(
-            "holding", call.data["address"], call.data["value"]
+            "holding", call.data["address"], call.data["value"],
+            context=call.context,
         )
 
     for name, handler, schema in (
