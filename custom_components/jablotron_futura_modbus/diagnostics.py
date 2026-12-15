@@ -12,8 +12,35 @@ from homeassistant.core import HomeAssistant
 from .block_planner import describe
 from .const import DOMAIN
 from .coordinator import FuturaCoordinator
+from .registers import REGISTERS
 
-TO_REDACT = {CONF_HOST, "mac_address", "serial_number", "user_password", "access_code"}
+#: Driven by the register map's `secret` flag, so a new code register cannot be
+#: forgotten here.
+SECRET_KEYS = {reg.key for reg in REGISTERS if reg.secret}
+
+TO_REDACT = {CONF_HOST, "mac_address", "serial_number"} | SECRET_KEYS
+
+
+def _redacted_raw(data) -> dict[str, list]:
+    """Raw words by block, with the words of secret registers masked.
+
+    The decoded `values` are redacted by key, but a block's raw words carry the
+    same numbers, and a unit that stores what it is given would show them here.
+    """
+    secret_at = {
+        (reg.table.value, reg.address + i)
+        for reg in REGISTERS
+        if reg.secret
+        for i in range(reg.words)
+    }
+    out: dict[str, list] = {}
+    for key, words in sorted(data.raw.items()):
+        table, _, start = key.partition(":")
+        out[key] = [
+            "**REDACTED**" if (table, int(start) + i) in secret_at else word
+            for i, word in enumerate(words)
+        ]
+    return out
 
 
 async def async_get_config_entry_diagnostics(
@@ -41,5 +68,5 @@ async def async_get_config_entry_diagnostics(
         ),
         # Raw words are the most useful thing in a bug report: they let a
         # decoding problem be reproduced without access to the hardware.
-        "raw_registers": {key: words for key, words in sorted(data.raw.items())},
+        "raw_registers": _redacted_raw(data),
     }

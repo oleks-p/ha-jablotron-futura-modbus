@@ -300,8 +300,8 @@ async def test_a_dead_unit_is_not_written_to(coordinator, events, mock_client):
 async def test_secrets_never_leave_the_integration(
     hass: HomeAssistant, setup_integration, coordinator, events, mock_client
 ):
-    # The real unit keeps no code: a code register reads back its lock state.
-    _ignore_writes(mock_client, to={900, 920, 922})
+    # The fake keeps what it is given, as a unit might, and a slow poll then
+    # reads the registers back into the coordinator before diagnostics run.
     secrets = {"access_code": 48271, "user_password": 31907,
                "password_timeout": 52613}
 
@@ -309,7 +309,10 @@ async def test_secrets_never_leave_the_integration(
         await coordinator.async_write(key, value)
     await hass.services.async_call(
         DOMAIN, "unlock_service", {"code": 40729}, blocking=True)
+    coordinator._last_slow = 0.0
+    await coordinator.async_refresh()
     await hass.async_block_till_done()
+    assert mock_client.peek(Table.HOLDING, 922) == 52613  # it did keep it
 
     assert [e.data["key"] for e in events] == [
         "access_code", "user_password", "password_timeout", "access_code"]
@@ -333,10 +336,10 @@ async def test_secrets_never_leave_the_integration(
         assert str(value) not in where
 
 
-async def test_a_secret_is_applied_on_the_acknowledgement_alone(
+async def test_a_secret_is_applied_on_the_acknowledgment_alone(
     coordinator, events, mock_client
 ):
-    """What a code register reads back is not the code, so it is not compared."""
+    """A code register is not compared with a read-back: it need not hold the code."""
     mock_client.poke(Table.HOLDING, 900, 7)
     _ignore_writes(mock_client, to={900})
     await coordinator.async_write("access_code", 123)
