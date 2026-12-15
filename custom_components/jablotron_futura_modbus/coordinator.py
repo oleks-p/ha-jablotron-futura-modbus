@@ -724,3 +724,30 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
             await self.client.write_multiple(1, zeros)
 
         await self._reported_write(items, send)
+
+    async def async_write_away(self, begin: int, end: int) -> None:
+        """Set the away period as one FC16 across both timestamps.
+
+        Holding 6-9 is one structure to the unit; reported per timestamp like
+        every other write.
+        """
+        words = encode_u32(begin) + encode_u32(end)
+        items = [
+            _WriteItem("away_begin", 6, words[:2], BY_KEY["away_begin"]),
+            _WriteItem("away_end", 8, words[2:], BY_KEY["away_end"]),
+        ]
+
+        async def send() -> None:
+            await self.client.write_multiple(6, words)
+
+        await self._reported_write(items, send)
+
+    async def async_clear_away(self) -> None:
+        """Clear the away period, a timestamp at a time as it always was."""
+        for key in ("away_begin", "away_end"):
+            reg = BY_KEY[key]
+
+            async def send(address: int = reg.address) -> None:
+                await self.client.write_multiple(address, [0, 0])
+
+            await self._reported_write([_WriteItem(key, reg.address, [0, 0], reg)], send)

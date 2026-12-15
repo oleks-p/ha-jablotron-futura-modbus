@@ -387,3 +387,54 @@ async def test_last_successful_read_moves_on_every_good_poll(
     await coordinator.async_refresh()
     assert not coordinator.last_update_success
     assert coordinator.last_success_at == second
+
+
+async def test_set_away_reports_both_timestamps(
+    hass: HomeAssistant, setup_integration, events, mock_client
+):
+    await hass.services.async_call(
+        DOMAIN, "set_away",
+        {"begin": "2027-01-10T08:00:00+00:00", "end": "2027-01-17T08:00:00+00:00"},
+        blocking=True)
+
+    assert [e.data["key"] for e in events] == ["away_begin", "away_end"]
+    assert [e.data["address"] for e in events] == [6, 8]
+    assert {e.data["outcome"] for e in events} == {"applied"}
+    assert all(e.data["new"] == e.data["read_back"] > 0 for e in events)
+
+
+async def test_set_away_not_kept_is_not_applied(
+    hass: HomeAssistant, setup_integration, events, mock_client
+):
+    original = mock_client.write_registers
+
+    async def keep_other(address, values=(), **kwargs):
+        return await original(address, values=[v + 1 for v in values], **kwargs)
+
+    mock_client.write_registers = keep_other
+    with pytest.raises(HomeAssistantError) as raised:
+        await hass.services.async_call(
+            DOMAIN, "set_away",
+            {"begin": "2027-01-10T08:00:00+00:00",
+             "end": "2027-01-17T08:00:00+00:00"},
+            blocking=True)
+
+    assert raised.value.translation_key == "write_not_applied"
+    assert {e.data["outcome"] for e in events} == {"not_applied"}
+    assert len(events) == 2
+
+
+async def test_clear_away_reports_and_a_dead_unit_is_heard(
+    hass: HomeAssistant, setup_integration, events, mock_client
+):
+    await hass.services.async_call(DOMAIN, "clear_away", {}, blocking=True)
+    assert [(e.data["key"], e.data["outcome"], e.data["new"]) for e in events] == [
+        ("away_begin", "applied", 0), ("away_end", "applied", 0)]
+
+    events.clear()
+    mock_client.silent = lambda *_: True
+    with pytest.raises(HomeAssistantError):
+        await hass.services.async_call(DOMAIN, "clear_away", {}, blocking=True)
+    # The first timestamp got no answer, so the second is not tried.
+    assert [(e.data["key"], e.data["outcome"]) for e in events] == [
+        ("away_begin", "no_answer")]

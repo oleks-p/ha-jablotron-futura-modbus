@@ -34,7 +34,7 @@ from .const import (
     SERVICE_WRITE_REGISTER,
     TIMER_LIMITS,
 )
-from .coordinator import FuturaCoordinator, encode_u32
+from .coordinator import FuturaCoordinator
 from .modbus_client import FuturaClient, FuturaConnectionError
 
 _LOGGER = logging.getLogger(__name__)
@@ -291,16 +291,11 @@ def _async_register_services(hass: HomeAssistant) -> None:
         # and the register map exposes no clock to compare against -- only the
         # RTC battery voltage. Left as one request because it is the better
         # reading of the spec, not because it fixed anything.
-        await coordinator.client.write_multiple(
-            6, encode_u32(begin_ts) + encode_u32(end_ts)
-        )
-        await coordinator.async_request_refresh()
+        await coordinator.async_write_away(begin_ts, end_ts)
 
     async def clear_away(call: ServiceCall) -> None:
         coordinator = _resolve(hass, call)
-        await coordinator.client.write_multiple(6, [0, 0])
-        await coordinator.client.write_multiple(8, [0, 0])
-        await coordinator.async_request_refresh()
+        await coordinator.async_clear_away()
 
     async def set_function(call: ServiceCall) -> None:
         coordinator = _resolve(hass, call)
