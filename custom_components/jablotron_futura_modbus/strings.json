@@ -870,6 +870,9 @@
       "hw_revision": {
         "name": "Hardware revision"
       },
+      "last_successful_read": {
+        "name": "Last successful read"
+      },
       "mac_address": {
         "name": "MAC address"
       },
@@ -1172,6 +1175,17 @@
       "time_program": {
         "name": "Schedule"
       }
+    }
+  },
+  "exceptions": {
+    "write_not_applied": {
+      "message": "The Futura did not apply {key}: wrote {expected}, it reads {actual}."
+    },
+    "write_failed": {
+      "message": "No answer from the Futura while writing: {error}"
+    },
+    "write_refused": {
+      "message": "The Futura refused the write (Modbus exception {code})."
     }
   }
 }

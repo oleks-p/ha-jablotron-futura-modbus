@@ -168,6 +168,14 @@ DERIVED: tuple[SensorEntityDescription, ...] = (
         icon="mdi:bag-suitcase-off",
     ),
     SensorEntityDescription(
+        key="last_successful_read",
+        translation_key="last_successful_read",
+        name="Last successful read",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        icon="mdi:clock-check-outline",
+    ),
+    SensorEntityDescription(
         key="model",
 
         translation_key="model",
@@ -243,7 +251,10 @@ async def async_setup_entry(
     polled = {reg.key for block in coordinator.blocks for reg in block.registers}
 
     entities: list[SensorEntity] = [
-        FuturaSensor(coordinator, desc) for desc in DERIVED
+        FuturaLastReadSensor(coordinator, desc)
+        if desc.key == "last_successful_read"
+        else FuturaSensor(coordinator, desc)
+        for desc in DERIVED
     ]
     entities += [
         FuturaValveCountSensor(coordinator, side, label)
@@ -269,6 +280,19 @@ class FuturaSensor(FuturaEntity, SensorEntity):
     @property
     def native_value(self) -> Any:
         return self.coordinator.data.get(self.entity_description.key)
+
+
+class FuturaLastReadSensor(FuturaEntity, SensorEntity):
+    """When the unit last answered a poll.
+
+    A timeout keeps every entity's last reading, so nothing else shows whether
+    the unit still answers; whatever wants to know whether it has answered
+    since an event compares against this.
+    """
+
+    @property
+    def native_value(self) -> Any:
+        return self.coordinator.last_success_at
 
 
 class FuturaSlotCountSensor(FuturaEntity, SensorEntity):

@@ -131,6 +131,7 @@ ONE_OFF: dict[str, str] = {
     "build_number": "Номер збірки",
     "regmap_version": "Версія карти регістрів",
     "variant": "Варіант моделі",
+    "last_successful_read": "Останнє успішне читання",
     "model": "Модель",
     # ── diagnostics ───────────────────────────────────────────────────────
     "rtc_battery_voltage": "Напруга батареї RTC",

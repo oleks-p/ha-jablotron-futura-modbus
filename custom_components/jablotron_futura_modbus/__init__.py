@@ -10,7 +10,11 @@ from homeassistant.components.http import StaticPathConfig
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import ATTR_DEVICE_ID, CONF_HOST, CONF_NAME, CONF_PORT
 from homeassistant.core import HomeAssistant, ServiceCall
-from homeassistant.exceptions import ConfigEntryNotReady, ServiceValidationError
+from homeassistant.exceptions import (
+    ConfigEntryNotReady,
+    HomeAssistantError,
+    ServiceValidationError,
+)
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers import device_registry as dr
 from homeassistant.util import dt as dt_util
@@ -328,14 +332,15 @@ def _async_register_services(hass: HomeAssistant) -> None:
 
     async def unlock_service(call: ServiceCall) -> None:
         coordinator = _resolve(hass, call)
+        # Through the reported path, as a secret: the outcome is heard like any
+        # write's, and the code itself goes nowhere.
         try:
-            await coordinator.client.write_single(900, call.data["code"])
-        except Exception as err:  # noqa: BLE001 - reported, not fatal
+            await coordinator.async_write_raw("holding", 900, call.data["code"])
+        except HomeAssistantError as err:
             raise ServiceValidationError(
                 "The unit refused the service code; registers at 900 and above "
-                f"stay locked on consumer firmware ({err})"
+                f"stay locked on consumer firmware ({err.__cause__ or err})"
             ) from err
-        await coordinator.async_request_refresh()
 
     async def write_register(call: ServiceCall) -> None:
         coordinator = _resolve(hass, call)

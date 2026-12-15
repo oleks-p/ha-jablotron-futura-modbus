@@ -28,6 +28,14 @@ MAX_SCAN_INTERVAL: Final = 300
 # unrelated readings such as the outdoor probe visibly re-sampling on every tap.
 WRITE_REFRESH_COOLDOWN: Final = 2.0
 
+# Fired once per register a write was asked to change, whatever came of it, so
+# an automation can hear a command the unit did not take.
+EVENT_WRITTEN: Final = f"{DOMAIN}_written"
+
+# A countdown timer starts counting the moment it is written, and the read-back
+# follows within a second, so it may read this many seconds lower than written.
+COUNTDOWN_TOLERANCE: Final = 5
+
 # Register map v4.00 requires firmware FUA.P.05.00 or newer.
 MIN_FIRMWARE: Final = (5, 0)
 

@@ -208,6 +208,35 @@ is configured.
 | `unlock_service` | Attempt to unlock the service register range. Consumer firmware normally refuses. |
 | `write_register` | Escape hatch for holding registers this integration does not model. |
 
+### Events
+
+`jablotron_futura_modbus_written` fires once for every register a write was
+asked to change, after the write is read back and before any error reaches the
+caller, so an automation can hear a command the unit did not take. Fields:
+`entry_id`, `at` (UTC, ISO), `key` (the register's key, or `holding_<address>`
+for one the map does not model), `table`, `address`, `old` (before the write,
+`null` if it could not be read), `new` (the value written), `read_back` (`null`
+if none), `applied` (true only for `applied`) and `outcome`:
+
+| `outcome` | When |
+|---|---|
+| `applied` | written and read back as written |
+| `not_applied` | answered, but the read-back is not the value written |
+| `no_answer` | a read or the write timed out, or the link was down |
+| `refused` | the unit answered with a Modbus exception |
+
+A countdown timer (boost, circulation, overpressure, night, party, an external
+button's timer) counts down as soon as it is written, so a read-back up to 5 s
+below the value written is `applied`, and a written 0 must read 0. The service
+code, user password and password timeout are the exception to everything above:
+their `old`, `new` and `read_back` are always `null`, and `applied` means the
+unit acknowledged the write. The diagnostics carry the last 20 writes in the
+same form.
+
+The diagnostic sensor **Last successful read** holds the time of the last poll
+that read the unit. The unit keeps its last readings through a timeout, so this
+is what shows whether it has answered since an event.
+
 ## Options
 
 **Settings → Devices & services → Jablotron Futura → Configure**

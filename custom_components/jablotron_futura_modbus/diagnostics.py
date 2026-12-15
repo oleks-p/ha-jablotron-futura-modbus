@@ -32,6 +32,13 @@ async def async_get_config_entry_diagnostics(
         "present": sorted(data.present),
         "topology": data.topology,
         "stale_blocks": data.stale_blocks,
+        # Secrets are null in every record, so the log is safe to share.
+        "write_log": list(coordinator.write_log),
+        "last_successful_read": (
+            coordinator.last_success_at.isoformat()
+            if coordinator.last_success_at
+            else None
+        ),
         # Raw words are the most useful thing in a bug report: they let a
         # decoding problem be reproduced without access to the hardware.
         "raw_registers": {key: words for key, words in sorted(data.raw.items())},

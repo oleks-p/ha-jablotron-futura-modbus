@@ -64,6 +64,10 @@ class FuturaTimeoutError(FuturaConnectionError):
 class FuturaModbusError(Exception):
     """The unit answered with a Modbus exception."""
 
+    def __init__(self, message: str, code: int | None = None) -> None:
+        super().__init__(message)
+        self.code = code
+
 
 class _ConnectionTaken(Exception):
     """The unit reset our connection, as it does when another client connects."""
@@ -233,7 +237,9 @@ class FuturaClient:
         if result.isError():
             # A Modbus exception means a bad address, not a bad socket, so
             # the connection stays up.
-            raise FuturaModbusError(f"{what}: {result}")
+            raise FuturaModbusError(
+                f"{what}: {result}", getattr(result, "exception_code", None)
+            )
         return result
 
     async def read(self, table: str, address: int, count: int) -> list[int]:

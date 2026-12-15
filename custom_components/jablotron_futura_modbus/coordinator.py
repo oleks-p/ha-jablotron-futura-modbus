@@ -5,11 +5,14 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import time
+from collections import deque
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import Any
 
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.debounce import Debouncer
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 from homeassistant.util import dt as ha_dt
@@ -19,10 +22,12 @@ from .const import (
     CONF_ENABLE_CORRECTIONS,
     CONF_SCAN_INTERVAL,
     CONF_SLOW_INTERVAL,
+    COUNTDOWN_TOLERANCE,
     DEFAULT_NAME,
     DEFAULT_SCAN_INTERVAL,
     DEFAULT_SLOW_INTERVAL,
     DOMAIN,
+    EVENT_WRITTEN,
     MIN_FIRMWARE,
     NTC_DISCONNECTED_RAW,
     WRITE_REFRESH_COOLDOWN,
@@ -116,6 +121,49 @@ def decode_register(reg: Reg, words: list[int], offset: int) -> Any:
     return raw
 
 
+#: The five registers `async_stop_all_functions` clears, in address order.
+_FUNCTION_TIMERS = (
+    "boost_timer",
+    "circulation_timer",
+    "overpressure_timer",
+    "night_timer",
+    "party_timer",
+)
+
+#: Single-register holding values by address, so a raw write to a modelled
+#: address is reported under that register's name and treated by its rules.
+_HOLDING_BY_ADDRESS: dict[int, Reg] = {
+    reg.address: reg
+    for reg in REGISTERS
+    if reg.table is Table.HOLDING and reg.words == 1
+}
+
+
+@dataclass
+class _WriteItem:
+    """One register of a write: what was sent for it, and how to judge it."""
+
+    key: str
+    address: int
+    words: list[int]
+    #: None for an address the map does not model.
+    reg: Reg | None
+
+    def decode(self, words: list[int]) -> Any:
+        if self.reg is None:
+            return words[0]
+        return decode_register(self.reg, words, 0)
+
+    def matches(self, got: list[int]) -> bool:
+        """Raw words, compared exactly, so a scaled value needs no tolerance."""
+        if self.reg is not None and self.reg.countdown:
+            # Already counting down by the time it was read; a 0 stays 0
+            # because nothing can read below it.
+            written = self.words[0]
+            return written - COUNTDOWN_TOLERANCE <= got[0] <= written
+        return got == self.words
+
+
 def bits_to_flags(value: int, table: dict[int, str], prefix: str) -> dict[str, bool]:
     return {f"{prefix}{name}": bool(value >> bit & 1) for bit, name in table.items()}
 
@@ -174,6 +222,11 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
         self._stale: list[str] = []
         self._primed = False
         self.data = FuturaData()
+        #: When a poll last got a reading from the unit. A timeout keeps the
+        #: last readings, so the entities alone cannot say whether it answers.
+        self.last_success_at: dt.datetime | None = None
+        #: What the last writes did, same record as the event minus the entry.
+        self.write_log: deque[dict[str, Any]] = deque(maxlen=20)
 
     @staticmethod
     def _active_registers(options: dict[str, Any]) -> tuple[Reg, ...]:
@@ -207,6 +260,7 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
         present = self.data.present if self.data else set()
 
         self._stale.clear()
+        read_any = False
         deferred: list[Block] = []
         for block in self._blocks:
             if block.tier is Tier.SLOW and not include_slow:
@@ -215,7 +269,7 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
             if gates and not (gates & present):
                 deferred.append(block)
                 continue
-            await self._fetch(block)
+            read_any |= await self._fetch(block)
 
         # Decode from the whole cache, not just this cycle's reads: slow-tier
         # values must survive the fast polls in between, or every peripheral
@@ -225,19 +279,24 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
         if deferred:
             newly = [b for b in deferred if b.gate_keys() & data.present]
             for block in newly:
-                await self._fetch(block)
+                read_any |= await self._fetch(block)
             if newly:
                 data = self._build()
 
         if include_slow:
             self._last_slow = now
 
+        if read_any:
+            self.last_success_at = ha_dt.utcnow()
         self._primed = True
         self._check_firmware(data)
         return data
 
-    async def _fetch(self, block: Block) -> None:
-        """Read one block into the cache, keeping prior words if it fails."""
+    async def _fetch(self, block: Block) -> bool:
+        """Read one block into the cache, keeping prior words if it fails.
+
+        True when the unit answered with the words.
+        """
         key = self._cache_key(block)
         try:
             words = await self.client.read(
@@ -252,7 +311,7 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
                 raise UpdateFailed(str(err)) from err
             _LOGGER.debug("Keeping the last reading of %s: %s", block, err)
             self._stale.append(str(block))
-            return
+            return False
         except FuturaConnectionError as err:
             raise UpdateFailed(str(err)) from err
         except FuturaModbusError as err:
@@ -260,8 +319,9 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
             # the rest of the entities alive.
             _LOGGER.warning("Skipping %s: %s", block, err)
             self._stale.append(str(block))
-            return
+            return False
         self._cache[key] = words
+        return True
 
     @staticmethod
     def _cache_key(block: Block) -> str:
@@ -467,6 +527,155 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
             if offset >= 0 and offset + len(words) <= len(cached):
                 cached[offset : offset + len(words)] = words
 
+    async def _reported_write(
+        self,
+        items: list[_WriteItem],
+        send: Callable[[], Awaitable[None]],
+    ) -> None:
+        """Run one write, read it back, and report each register on the bus.
+
+        `items` are the consecutive holding registers the one request writes.
+        The reading before and after are one FC3 each over the same span, so a
+        write costs the unit three requests, all through the client's lock.
+
+        Whatever happens, one event per register fires before this raises, so
+        a schedule or a scene that nobody is watching is heard as well as a
+        person tapping a control. What the caller then sees is a translated
+        error: the unit did not answer, refused the write, or kept something
+        else.
+        """
+        start = items[0].address
+        count = sum(len(item.words) for item in items)
+        secret = any(item.reg is not None and item.reg.secret for item in items)
+
+        before: list[int] | None = None
+        failure: Exception | None = None
+        sent = False
+        after: list[int] | None = None
+
+        # A code register reads back its lock state, not the code, so there is
+        # nothing to compare and nothing to learn before writing it either.
+        if not secret:
+            try:
+                before = await self.client.read("holding", start, count)
+            except FuturaConnectionError as err:
+                # Nothing was sent: a unit that does not answer a read will not
+                # take the write either, and one timeout is enough to wait for.
+                failure = err
+            except FuturaModbusError:
+                before = None  # unreadable is not unwritable
+
+        if failure is None:
+            try:
+                await send()
+                sent = True
+            except (FuturaConnectionError, FuturaModbusError) as err:
+                failure = err
+
+        if sent and not secret:
+            try:
+                after = await self.client.read("holding", start, count)
+            except (FuturaConnectionError, FuturaModbusError) as err:
+                failure = err
+
+        records = self._records(items, before, after, failure, sent, secret)
+        for record in records:
+            self.write_log.append(record)
+            self._fire_written(record)
+
+        if after is not None:
+            self._patch_cache(start, after)
+            self.async_set_updated_data(self._build())
+        if sent:
+            await self.async_request_refresh()
+
+        if failure is not None:
+            raise self._write_error(failure) from failure
+        for item, record in zip(items, records, strict=True):
+            if record["outcome"] == "not_applied":
+                raise HomeAssistantError(
+                    translation_domain=DOMAIN,
+                    translation_key="write_not_applied",
+                    translation_placeholders={
+                        "key": item.key,
+                        "expected": str(record["new"]),
+                        "actual": str(record["read_back"]),
+                    },
+                )
+
+    @staticmethod
+    def _records(
+        items: list[_WriteItem],
+        before: list[int] | None,
+        after: list[int] | None,
+        failure: Exception | None,
+        sent: bool,
+        secret: bool,
+    ) -> list[dict[str, Any]]:
+        """One record per register: what was asked, what was seen, what came of it."""
+        at = ha_dt.utcnow().isoformat()
+        if failure is None:
+            outcome = "applied"
+        elif isinstance(failure, FuturaModbusError):
+            outcome = "refused"
+        else:
+            outcome = "no_answer"
+
+        records: list[dict[str, Any]] = []
+        offset = 0
+        for item in items:
+            width = len(item.words)
+            old = new = read_back = None
+            this = outcome
+            if not secret:
+                new = item.decode(item.words)
+                if before is not None:
+                    old = item.decode(before[offset : offset + width])
+                if after is not None:
+                    got = after[offset : offset + width]
+                    read_back = item.decode(got)
+                    this = "applied" if item.matches(got) else "not_applied"
+            records.append(
+                {
+                    "at": at,
+                    "key": item.key,
+                    "table": Table.HOLDING.value,
+                    "address": item.address,
+                    "old": old,
+                    "new": new,
+                    "read_back": read_back,
+                    "applied": this == "applied",
+                    "outcome": this,
+                }
+            )
+            offset += width
+        return records
+
+    def _fire_written(self, record: dict[str, Any]) -> None:
+        """Tell the bus. Reporting must never be what breaks a write."""
+        try:
+            self.hass.bus.async_fire(
+                EVENT_WRITTEN,
+                {**record, "entry_id": self.config_entry.entry_id},
+            )
+        except Exception:  # noqa: BLE001 - the caller's error matters more
+            _LOGGER.warning("Could not report the write of %s", record["key"],
+                            exc_info=True)
+
+    @staticmethod
+    def _write_error(failure: Exception) -> HomeAssistantError:
+        if isinstance(failure, FuturaModbusError):
+            return HomeAssistantError(
+                translation_domain=DOMAIN,
+                translation_key="write_refused",
+                translation_placeholders={"code": str(failure.code)},
+            )
+        return HomeAssistantError(
+            translation_domain=DOMAIN,
+            translation_key="write_failed",
+            translation_placeholders={"error": str(failure)},
+        )
+
     async def async_write(self, key: str, value: float) -> None:
         """Write a register by key, scaling and encoding as its type requires."""
         reg = BY_KEY[key]
@@ -475,30 +684,43 @@ class FuturaCoordinator(DataUpdateCoordinator[FuturaData]):
 
         if reg.kind is Kind.U32:
             words = encode_u32(int(value))
-            await self.client.write_multiple(reg.address, words)
+
+            async def send() -> None:
+                await self.client.write_multiple(reg.address, words)
         else:
             raw = int(round(value / reg.scale)) if reg.scale != 1.0 else int(value)
             words = [raw & 0xFFFF]
-            await self.client.write_single(reg.address, words[0])
 
-        # Reflect the change immediately rather than waiting for the next poll.
-        self._patch_cache(reg.address, words)
-        self.async_set_updated_data(self._build())
-        await self.async_request_refresh()
+            async def send() -> None:
+                await self.client.write_single(reg.address, words[0])
+
+        await self._reported_write([_WriteItem(key, reg.address, words, reg)], send)
 
     async def async_write_raw(self, table: str, address: int, value: int) -> None:
         """Escape hatch for registers the map does not model."""
         if table != Table.HOLDING.value:
             raise ValueError("only holding registers are writable")
-        await self.client.write_single(address, value)
-        self._patch_cache(address, [value & 0xFFFF])
-        self.async_set_updated_data(self._build())
-        await self.async_request_refresh()
+        words = [value & 0xFFFF]
+        # A modelled address keeps its name, scale and flags: a raw write of the
+        # service code is still a secret, and a raw write of a timer a countdown.
+        reg = _HOLDING_BY_ADDRESS.get(address)
+        key = reg.key if reg else f"holding_{address}"
+
+        async def send() -> None:
+            await self.client.write_single(address, value)
+
+        await self._reported_write([_WriteItem(key, address, words, reg)], send)
 
     async def async_stop_all_functions(self) -> None:
         """Clear boost, circulation, overpressure, night and party at once."""
         zeros = [0, 0, 0, 0, 0]
-        await self.client.write_multiple(1, zeros)
-        self._patch_cache(1, zeros)
-        self.async_set_updated_data(self._build())
-        await self.async_request_refresh()
+        items = [
+            _WriteItem(key, reg.address, [0], reg)
+            for key in _FUNCTION_TIMERS
+            for reg in (BY_KEY[key],)
+        ]
+
+        async def send() -> None:
+            await self.client.write_multiple(1, zeros)
+
+        await self._reported_write(items, send)
